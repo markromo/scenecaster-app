@@ -185,16 +185,24 @@ function activateLicense(token) {
     return { success: true, payload, needsDatePicker: true }
   }
   // Already-finalized token — store immediately
+  const previousP = getPreviousLicenseP()
+  const cleared = licenseChanged(previousP, payload.p)
+  if (cleared) {
+    console.log('License changed — clearing previous show data')
+    clearPreviousShow()
+  }
   const machineId = getMachineId()
   ensureDirs()
   fs.writeFileSync(LICENSE_FILE, JSON.stringify({ token, machineId, activatedAt: new Date().toISOString() }))
-  return { success: true, payload }
+  return { success: true, payload, previousShowCleared: cleared }
 }
 
 const BACKEND_URL = 'https://showrunner-backend-zoen.onrender.com'
 
 async function finalizeLicense({ token, closingDate }) {
   try {
+    const previousP = getPreviousLicenseP()
+
     const resp = await fetch(`${BACKEND_URL}/activate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -202,13 +210,19 @@ async function finalizeLicense({ token, closingDate }) {
     })
     const data = await resp.json()
     if (!resp.ok) return { success: false, error: data.error || 'Activation failed' }
-    // Verify the returned JWT before storing
     const { valid, payload, error } = verifyJWT(data.token)
     if (!valid) return { success: false, error: 'Server returned an invalid license.' }
+
+    const cleared = licenseChanged(previousP, payload.p)
+    if (cleared) {
+      console.log('License changed — clearing previous show data')
+      clearPreviousShow()
+    }
+
     const machineId = getMachineId()
     ensureDirs()
     fs.writeFileSync(LICENSE_FILE, JSON.stringify({ token: data.token, machineId, activatedAt: new Date().toISOString() }))
-    return { success: true, payload, capped: data.capped, expiryDate: data.expiryDate }
+    return { success: true, payload, capped: data.capped, expiryDate: data.expiryDate, previousShowCleared: cleared }
   } catch (e) {
     return { success: false, error: 'Could not reach activation server. Check your internet connection.' }
   }
@@ -227,6 +241,40 @@ function deleteShowFiles() {
     console.error('Error deleting show files:', e)
   }
   return count
+}
+
+function clearPreviousShow() {
+  ensureDirs()
+  deleteShowFiles()
+  try {
+    const configFiles = fs.readdirSync(CONFIG_DIR)
+    for (const f of configFiles) {
+      if (f.startsWith('cues-') || f.startsWith('custom-layout-')) {
+        fs.unlinkSync(path.join(CONFIG_DIR, f))
+      }
+    }
+  } catch (e) {
+    console.error('Error clearing previous show data:', e)
+  }
+}
+
+function getPreviousLicenseP() {
+  try {
+    if (!fs.existsSync(LICENSE_FILE)) return null
+    const stored = JSON.parse(fs.readFileSync(LICENSE_FILE, 'utf8'))
+    const { valid, payload } = verifyJWT(stored.token)
+    if (!valid) return null
+    return payload.p || null
+  } catch {
+    return null
+  }
+}
+
+function licenseChanged(oldP, newP) {
+  if (!oldP) return false
+  const oldKey = JSON.stringify(Array.isArray(oldP) ? oldP.sort() : [oldP])
+  const newKey = JSON.stringify(Array.isArray(newP) ? newP.sort() : [newP])
+  return oldKey !== newKey
 }
 
 // ── Custom layout (Director's Custom Mode foundation) ────────────────────────
