@@ -10,8 +10,9 @@ const fs = require('fs')
 // keychain to silently drop. Key generated at App Store Connect → Users and
 // Access → Integrations → Keys (Developer role). The .p8 file lives outside
 // this repo — never commit it.
-const APPLE_API_KEY_PATH = '/Users/Mark Romo/Documents/SceneCaster Code/AuthKey_MDMV994F72.p8'
-const APPLE_API_KEY_ID = 'MDMV994F72'
+// Key created 2026-12-02 for the Mac Studio (the old key's .p8 lived on the previous laptop).
+const APPLE_API_KEY_PATH = `${require('os').homedir()}/Documents/SceneCaster Code/AuthKey_QKDJG6XTVW.p8`
+const APPLE_API_KEY_ID = 'QKDJG6XTVW'
 const APPLE_API_ISSUER_ID = 'ef62f8bd-f373-45d7-8491-754696b06194'
 
 function sleep(ms) {

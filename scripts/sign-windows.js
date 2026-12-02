@@ -23,6 +23,12 @@ const CODESIGNTOOL_DIR = process.env.CODESIGNTOOL_DIR || `${process.env.HOME}/To
 // (not symlinked system-wide on purpose, see setup notes), and relying on
 // execFileSync resolving a custom env.PATH for the executable itself is an
 // avoidable ambiguity when the exact binary location is already known.
+// Newest code_sign_tool-*.jar in the tool's jar/ folder (version in the name changes between SSL.com releases).
+const CODESIGNTOOL_JAR = (() => {
+  const dir = `${CODESIGNTOOL_DIR}/jar`
+  const jars = require('fs').existsSync(dir) ? require('fs').readdirSync(dir).filter(f => /^code_sign_tool-.*\.jar$/.test(f)).sort() : []
+  return jars.length ? `${dir}/${jars[jars.length - 1]}` : `${dir}/code_sign_tool-1.3.3.jar`
+})()
 const JAVA_BIN = '/opt/homebrew/opt/openjdk/bin/java'
 
 // electron-builder calls this once per file that needs a Windows signature —
@@ -62,7 +68,7 @@ exports.sign = async function(configuration) {
     output = execFileSync(
       JAVA_BIN,
       [
-        '-jar', `${CODESIGNTOOL_DIR}/jar/code_sign_tool-1.3.2.jar`,
+        '-jar', CODESIGNTOOL_JAR,
         'sign',
         `-username=${process.env.CODESIGNTOOL_USERNAME}`,
         `-password=${process.env.CODESIGNTOOL_PASSWORD}`,

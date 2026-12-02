@@ -166,7 +166,7 @@ function checkLicense() {
     expiry.setHours(0, 0, 0, 0)
     if (today > expiry) {
       const deletedCount = deleteShowFiles()
-      return { status: 'expired', showName: showNameFromPackId(payload.p), expiryDate: payload.e, storeUrl: 'https://payhip.com/ellusionMEDIA', filesDeleted: deletedCount > 0 }
+      return { status: 'expired', showName: showNameFromPackId(payload.p), expiryDate: payload.e, storeUrl: 'https://shop.e-llusionmedia.com', filesDeleted: deletedCount > 0 }
     }
     return { status: 'active', payload, daysRemaining: Math.ceil((expiry - today) / (1000 * 60 * 60 * 24)) }
   } catch {
@@ -174,12 +174,42 @@ function checkLicense() {
   }
 }
 
-function activateLicense(token) {
+// Preview keys (free watermarked scenes) only ever contain Preview_ scene keys.
+function isPreviewPack(p) {
+  const ids = Array.isArray(p) ? p : (p ? [p] : [])
+  return ids.length > 0 && ids.every(id => typeof id === 'string' && id.startsWith('Preview_'))
+}
+
+// The license currently stored on this computer, if it is still valid and in date.
+function getCurrentLivePayload() {
+  try {
+    if (!fs.existsSync(LICENSE_FILE)) return null
+    const stored = JSON.parse(fs.readFileSync(LICENSE_FILE, 'utf8'))
+    const { valid, payload } = verifyJWT(stored.token)
+    if (!valid || !payload?.e) return null
+    const today = new Date(); today.setHours(0, 0, 0, 0)
+    const expiry = new Date(payload.e); expiry.setHours(0, 0, 0, 0)
+    return today > expiry ? null : payload
+  } catch { return null }
+}
+
+function activateLicense(token, confirmReplace = false) {
   const { valid, payload, error } = verifyJWT(token)
   if (!valid) return { success: false, error }
   const today = new Date(); today.setHours(0, 0, 0, 0)
   const expiry = new Date(payload.e); expiry.setHours(0, 0, 0, 0)
   if (today > expiry) return { success: false, error: 'This license key has already expired.' }
+  // A preview key would replace a real license (and delete its downloaded show
+  // files), so ask first. Nothing is changed until the user confirms.
+  if (isPreviewPack(payload.p) && !confirmReplace) {
+    const current = getCurrentLivePayload()
+    if (current && !isPreviewPack(current.p)) {
+      return {
+        success: false, needsReplaceConfirm: true,
+        message: 'You already have a SceneCaster license on this computer.\n\nEntering a preview key will replace it, and your downloaded show files will be removed. You can enter your original key again later, but you will need to download your show again.\n\nReplace it with the preview key?'
+      }
+    }
+  }
   // Purchase tokens contain pd (purchase date) — needs closing date before storing
   if (payload.pd) {
     return { success: true, payload, needsDatePicker: true }
@@ -340,7 +370,7 @@ function registerIPC() {
     event.returnValue = process.env.SCENECASTER_STRESS_TEST === '1'
   })
   ipcMain.handle('check-license', () => checkLicense())
-  ipcMain.handle('activate-license', (_, token) => activateLicense(token))
+  ipcMain.handle('activate-license', (_, token, confirmReplace) => activateLicense(token, !!confirmReplace))
   ipcMain.handle('finalize-license', (_, opts) => finalizeLicense(opts))
   ipcMain.handle('send-to-led', (_, data) => {
     if (!ledWindow) return
@@ -431,6 +461,25 @@ function registerIPC() {
       const cs = layout.customScenes[sceneRef.id]
       if (!cs) return { success: false, error: 'Custom scene not found' }
       cs.lighting = { cues: newCues || [] }
+    } else {
+      return { success: false, error: 'Unsupported sceneRef kind' }
+    }
+    return saveCustomLayout(showId, layout)
+  })
+
+  // 1.0.13: per-scene Notes (replaces the old Lighting Cues area). Same overlay
+  // pattern as triggers — keyed by stable scene id, master cues never mutated.
+  ipcMain.handle('save-scene-notes', (_, { showId, sceneRef, notes }) => {
+    if (!showId || !sceneRef) return { success: false, error: 'Missing showId or sceneRef' }
+    const text = typeof notes === 'string' ? notes : ''
+    const layout = getCustomLayout(showId) || emptyLayout(showId)
+    if (sceneRef.kind === 'master') {
+      layout.overrides[sceneRef.sceneId] = layout.overrides[sceneRef.sceneId] || {}
+      layout.overrides[sceneRef.sceneId].notes = text
+    } else if (sceneRef.kind === 'custom') {
+      const cs = layout.customScenes[sceneRef.id]
+      if (!cs) return { success: false, error: 'Custom scene not found' }
+      cs.notes = text
     } else {
       return { success: false, error: 'Unsupported sceneRef kind' }
     }
@@ -666,7 +715,9 @@ function buildMenu() {
         {
           label: 'Re-enter License Key…',
           click: () => {
-            if (fs.existsSync(LICENSE_FILE)) fs.unlinkSync(LICENSE_FILE)
+            // 1.0.13: the old license stays in place until a new key is actually
+            // accepted, so the previous-show clean-out (which compares old vs new)
+            // runs, and a cancelled/mistyped key doesn't lock the user out.
             if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.webContents.send('show-activate')
             }

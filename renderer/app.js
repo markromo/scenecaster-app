@@ -41,14 +41,17 @@ const el = {
   sceneList: document.getElementById('scene-list'), backdropScene: document.getElementById('backdrop-scene'),
   btnHideSkipped: document.getElementById('btn-hide-skipped'),
   backdropTrigger: document.getElementById('backdrop-trigger'),
-  lightingCueList: document.getElementById('lighting-cue-list'),
   btnB: document.getElementById('btn-b'),
-  btnL: document.getElementById('btn-l'), btnLBack: document.getElementById('btn-l-back'),
+  btnBBack: document.getElementById('btn-b-back'),
+  sceneNotes: document.getElementById('scene-notes'), notesSaved: document.getElementById('notes-saved'),
+  sceneCounter: document.getElementById('scene-counter'),
+  nextVideo: document.getElementById('next-video'), nextImg: document.getElementById('next-img'),
+  nextText: document.getElementById('next-text'), nextName: document.getElementById('next-name'),
+  ccAdjusted: document.getElementById('cc-adjusted'),
   btnBlack: document.getElementById('btn-black'),
-  btnEditCue: document.getElementById('btn-edit-cue'), btnTriggerEdit: document.getElementById('btn-trigger-edit'),
+  btnTriggerEdit: document.getElementById('btn-trigger-edit'),
   dissolveSlider: document.getElementById('dissolve-slider'),
   dissolveLabel: document.getElementById('dissolve-label'),
-  btnColorToggle: document.getElementById('btn-color-toggle'),
   btnRearProjection: document.getElementById('btn-rear-projection'),
   btnEditModeLock: document.getElementById('btn-edit-mode-lock'),
   btnResetShow: document.getElementById('btn-reset-show'),
@@ -233,7 +236,7 @@ async function initLicense() {
   if (result.status === 'invalid') {
     el.lockTitle.textContent = 'Invalid License'
     el.lockSub.textContent = result.error || 'This license key is not valid.'
-    el.btnRenew.onclick = () => window.showrunner.openUrl('https://payhip.com/ellusionMEDIA')
+    el.btnRenew.onclick = () => window.showrunner.openUrl('https://shop.e-llusionmedia.com')
     showScreen('lock'); return
   }
   if (result.status === 'active') checkAndDownload(result.payload, result.daysRemaining)
@@ -247,7 +250,11 @@ el.btnActivate.addEventListener('click', async () => {
   const token = el.inputKey.value.trim()
   if (!token) { showActivateError('Please enter your license key.'); return }
   el.btnActivate.textContent = 'Activating…'; el.btnActivate.disabled = true
-  const result = await window.showrunner.activateLicense(token)
+  let result = await window.showrunner.activateLicense(token)
+  if (result.needsReplaceConfirm) {
+    if (window.confirm(result.message)) result = await window.showrunner.activateLicense(token, true)
+    else { el.btnActivate.textContent = 'Activate'; el.btnActivate.disabled = false; return }
+  }
   el.btnActivate.textContent = 'Activate'; el.btnActivate.disabled = false
   if (!result.success) { showActivateError(result.error); return }
   if (result.needsDatePicker) {
@@ -259,7 +266,7 @@ el.btnActivate.addEventListener('click', async () => {
 })
 
 el.inputKey.addEventListener('keydown', e => { if (e.key === 'Enter') el.btnActivate.click() })
-el.linkPurchase?.addEventListener('click', () => window.showrunner.openUrl('https://payhip.com/ellusionMEDIA'))
+el.linkPurchase?.addEventListener('click', () => window.showrunner.openUrl('https://shop.e-llusionmedia.com'))
 function showActivateError(msg) { el.activateError.textContent = msg; el.activateError.classList.remove('hidden') }
 
 function showDatePickerStep() {
@@ -432,6 +439,13 @@ function normalizeLightingCues(lighting) {
   return []
 }
 
+// 1.0.13: the old Lighting Cues area became a plain Notes box. Existing lighting
+// cues are copied into Notes text (until the director saves their own notes).
+function lightingToNotes(cues) {
+  const lines = (cues || []).map(c => [c.cue_code, c.trigger].filter(Boolean).join(' — ')).filter(Boolean)
+  return lines.length ? 'Lighting: ' + lines.join('\n') : ''
+}
+
 function flattenScene(masterScene, meta, override, skip) {
   // Sparse override wins per-field; every untouched field still flows from master,
   // so our upstream cues fixes keep reaching the operator.
@@ -456,6 +470,7 @@ function flattenScene(masterScene, meta, override, skip) {
     backdrop_trigger,
     mti_page: masterScene.mti_pages,
     lighting_cues,
+    notes: typeof override?.notes === 'string' ? override.notes : lightingToNotes(lighting_cues),
   }
 }
 
@@ -476,6 +491,7 @@ function flattenCustomScene(cs, skip) {
     backdrop_trigger: cs.backdrop?.trigger || '',
     mti_page: cs.mti_pages || null,
     lighting_cues: normalizeLightingCues(cs.lighting),
+    notes: typeof cs.notes === 'string' ? cs.notes : lightingToNotes(normalizeLightingCues(cs.lighting)),
   }
 }
 
@@ -494,6 +510,7 @@ function flattenBlackout(bo) {
     backdrop_trigger: '',
     mti_page: null,
     lighting_cues: [],
+    notes: '',
   }
 }
 
@@ -505,6 +522,9 @@ async function mountShow(cues, folderPath, payload, daysRemaining, showId) {
   state.payload = payload            // kept so the show can be re-mounted (e.g. after Reset)
   state.daysRemaining = daysRemaining
   state.mediaPort = await window.showrunner.startMediaServer(folderPath)
+  // Re-entering a key with the app open leaves the previous show's preview state
+  // behind (stale 'file not found' banner, cached next-scene frame, pending notes).
+  flushNotes(); hidePreviewMissing(); _nextSrc = null; _notesShownFor = null
   state.backdropIndex = -1; state.lightingIndex = -1; state.lightingSubIndex = 0
   state.allScenes = []
 
@@ -941,6 +961,7 @@ async function duplicateScene(flatIndex) {
     renamable: true,
     backdrop: { file: src.video_file || null, label: copyName, repeat: false, trigger: src.backdrop_trigger || '' },
     lighting: { cues: (src.lighting_cues || []).map(c => ({ ...c })) },
+    notes: src.notes || '',
     mti_pages: src.mti_page || null,
     dissolveOverride: null,
   }
@@ -1205,141 +1226,125 @@ function playCurrentBackdrop() {
   updateColorLabels(cc)
 }
 
-// ── L key — lighting advance ────────────────────────────────────────────────────
-function advanceLighting() {
-  if (!state.allScenes.length) return
-  const scene = state.allScenes[state.lightingIndex]
-  const cues = scene?.lighting_cues || []
-  if (state.lightingSubIndex < cues.length - 1) state.lightingSubIndex++
-  updateCenterPanel()
+// ── Shift+B — back one scene ────────────────────────────────────────────────────
+// Goes to the previous non-skipped scene. Blackout stays one-way by design:
+// a black beat is just another entry in the list, so stepping back from the
+// scene after it lands on the entry before it (or the blackout entry itself).
+function previousPlayableIndex() {
+  let p = state.backdropIndex - 1
+  while (p >= 0 && state.allScenes[p]?.skip) p--
+  return p
+}
+function nextPlayableIndex() {
+  let n = state.backdropIndex + 1
+  while (n < state.allScenes.length && state.allScenes[n]?.skip) n++
+  return n < state.allScenes.length ? n : -1
+}
+function backBackdrop() {
+  if (state.backdropIndex <= 0) return
+  const p = previousPlayableIndex()
+  if (p < 0) return
+  state.backdropIndex = p
+  state.lightingIndex = p; state.lightingSubIndex = 0
+  playCurrentBackdrop(); updateCenterPanel(); renderSceneList()
+  scrollSceneIntoView(p)
 }
 
-function backLighting() {
-  if (!state.allScenes.length) return
-  if (state.lightingSubIndex > 0) {
-    state.lightingSubIndex--
-  } else if (state.lightingIndex > 0) {
-    state.lightingIndex--
-    const prevScene = state.allScenes[state.lightingIndex]
-    const prevCues = prevScene?.lighting_cues || []
-    state.lightingSubIndex = Math.max(0, prevCues.length - 1)
+// ── Notes (per scene, saved automatically) ──────────────────────────────────────
+let _notesTimer = null, _notesPending = null, _notesShownFor = null
+function flushNotes() {
+  if (_notesTimer) { clearTimeout(_notesTimer); _notesTimer = null }
+  if (!_notesPending) return
+  const sc = _notesPending; _notesPending = null
+  window.showrunner.saveSceneNotes({ showId: state.showId, sceneRef: sc.sceneRef, notes: sc.notes || '' })
+  el.notesSaved.textContent = 'Saved'
+}
+el.sceneNotes.addEventListener('input', () => {
+  const sc = state.allScenes[state.backdropIndex]
+  if (!sc || sc.kind === 'blackout') return
+  sc.notes = el.sceneNotes.value
+  _notesPending = sc
+  el.notesSaved.textContent = 'Saving…'
+  if (_notesTimer) clearTimeout(_notesTimer)
+  _notesTimer = setTimeout(flushNotes, 600)
+})
+el.sceneNotes.addEventListener('blur', flushNotes)
+window.addEventListener('beforeunload', flushNotes)
+
+// ── Up next preview — a still of the next scene's first frame, never playing ───
+let _nextSrc = null
+function updateNextPreview() {
+  const i = nextPlayableIndex()
+  const sc = i >= 0 ? state.allScenes[i] : null
+  const showText = (t) => {
+    el.nextVideo.classList.add('hidden'); el.nextImg.classList.add('hidden')
+    el.nextText.textContent = t; el.nextText.classList.remove('hidden')
+    _nextSrc = null
   }
-  updateCenterPanel()
+  if (!sc) { showText(state.allScenes.length ? 'End of show' : ''); el.nextName.textContent = '—'; return }
+  el.nextName.textContent = sc.name || ''
+  if (sc.kind === 'blackout') { showText('Blackout'); return }
+  if (!sc.video_file || !state.folderPath) { showText('—'); return }
+  const src = state.mediaPort
+    ? `http://127.0.0.1:${state.mediaPort}/${encodeURIComponent(sc.video_file)}`
+    : window.showrunner.toFileUrl(`${state.folderPath}/${sc.video_file}`)
+  el.nextText.classList.add('hidden')
+  if (src === _nextSrc) return
+  _nextSrc = src
+  if (sc.isStill) {
+    el.nextVideo.classList.add('hidden'); el.nextVideo.removeAttribute('src')
+    el.nextImg.src = src; el.nextImg.classList.remove('hidden')
+  } else {
+    el.nextImg.classList.add('hidden'); el.nextImg.removeAttribute('src')
+    el.nextVideo.classList.remove('hidden')
+    // Many scenes fade in from black, so frame 0 can look empty — peek ~1s in (or midway if shorter).
+    el.nextVideo.onloadeddata = () => {
+      try { el.nextVideo.currentTime = Math.min(1, (el.nextVideo.duration || 2) / 2) } catch {}
+    }
+    el.nextVideo.onerror = () => showText('—')
+    el.nextVideo.src = src
+    el.nextVideo.load()
+  }
 }
 
 // ── Center panel update ─────────────────────────────────────────────────────────
+const TRIGGER_EMPTY_HTML = '<span class="trigger-empty">No trigger set. Click Edit trigger to add one.</span>'
+function triggerDisplayHtml(t) { return t || TRIGGER_EMPTY_HTML }
+
 function updateCenterPanel() {
   const bs = state.allScenes[state.backdropIndex]
-  const ls = state.allScenes[state.lightingIndex]
   el.backdropScene.textContent = bs ? bs.name : '—'
   if (el.backdropTrigger.contentEditable !== 'true') {
-    el.backdropTrigger.innerHTML = bs?.backdrop_trigger || 'Click → when the scene changes'
+    el.backdropTrigger.innerHTML = bs ? triggerDisplayHtml(bs.backdrop_trigger) : ''
   }
-
-  const cues = ls?.lighting_cues || []
-  el.lightingCueList.innerHTML = ''
-  if (cues.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'cue-item-empty'
-    empty.textContent = ls ? '(no cue set)' : '—'
-    el.lightingCueList.appendChild(empty)
-  } else {
-    cues.forEach((c, i) => {
-      const item = document.createElement('div')
-      item.className = `cue-item ${i === state.lightingSubIndex ? 'active' : 'inactive'}`
-      item.innerHTML = `<div class="cue-item-code">${escHtml(c.cue_code || '(no code)')}</div><div class="cue-item-trigger">${escHtml(c.trigger || '')}</div>`
-      el.lightingCueList.appendChild(item)
-      if (i === state.lightingSubIndex) setTimeout(() => item.scrollIntoView({ block: 'nearest', behavior: 'smooth' }), 0)
-    })
+  el.btnTriggerEdit.disabled = !bs
+  // Notes box follows the current scene; don't overwrite while the director is typing in it.
+  if (bs !== _notesShownFor || document.activeElement !== el.sceneNotes) {
+    el.sceneNotes.value = bs ? (bs.notes || '') : ''
   }
-
-  const counter = document.getElementById('lighting-counter')
-  if (counter) {
-    if (cues.length > 1) { counter.textContent = `${state.lightingSubIndex + 1} of ${cues.length}`; counter.classList.remove('hidden') }
-    else { counter.textContent = ''; counter.classList.add('hidden') }
-  }
-
-  const atLastCue = cues.length === 0 || state.lightingSubIndex >= cues.length - 1
-  el.btnL.disabled = atLastCue
-  el.btnLBack.disabled = state.lightingSubIndex <= 0
+  _notesShownFor = bs || null
+  el.sceneNotes.disabled = !bs || bs.kind === 'blackout'
+  // Scene counter counts only playable (non-skipped) scenes.
+  const playable = state.allScenes.filter(s => !s.skip).length
+  const pos = state.allScenes.slice(0, state.backdropIndex + 1).filter(s => !s.skip).length
+  el.sceneCounter.textContent = bs && playable ? `Scene ${pos} of ${playable}` : ''
+  el.btnBBack.disabled = state.backdropIndex <= 0 || previousPlayableIndex() < 0
+  updateNextPreview()
 }
 
 // ── Controls ────────────────────────────────────────────────────────────────────
 
 el.btnB.addEventListener('click', advanceBackdrop)
-el.btnL.addEventListener('click', advanceLighting)
-el.btnLBack.addEventListener('click', backLighting)
+el.btnBBack.addEventListener('click', backBackdrop)
 el.btnBlack.addEventListener('click', () => {
   console.log('[scene-change] Blackout triggered (button or spacebar) — sending black command')
   const cmd = { type: 'black', dissolve: state.dissolveTime }
   window.showrunner.sendToLed(cmd); previewCommand(cmd)
 })
 
-// ── Edit Cue Modal ──────────────────────────────────────────────────────────────
-const modal = document.getElementById('edit-cue-modal')
-const modalSceneName = document.getElementById('modal-scene-name')
-const modalCueRows = document.getElementById('modal-cue-rows')
-
 function escHtml(str) {
   return (str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
-
-function renumberCueRows() {
-  modalCueRows.querySelectorAll('.cue-row').forEach((row, i) => {
-    const num = row.querySelector('.cue-row-num')
-    if (num) num.textContent = i + 1
-  })
-}
-
-function addCueRow(cueCode, trigger) {
-  const rows = modalCueRows.querySelectorAll('.cue-row')
-  const rowNum = rows.length + 1
-  const row = document.createElement('div')
-  row.className = 'cue-row'
-  row.innerHTML = `<span class="cue-row-num">${rowNum}</span><input type="text" class="cue-row-code" placeholder="e.g. LQ 42" value="${escHtml(cueCode)}"/><input type="text" class="cue-row-trigger" placeholder="Trigger line…" value="${escHtml(trigger)}"/><button class="cue-row-remove" title="Remove">×</button>`
-  row.querySelector('.cue-row-remove').addEventListener('click', () => { row.remove(); renumberCueRows() })
-  modalCueRows.appendChild(row)
-}
-
-function buildCueRows(cues) {
-  modalCueRows.innerHTML = ''
-  const hdr = document.createElement('div')
-  hdr.className = 'modal-cue-header'
-  hdr.innerHTML = '<span></span><span>Cue Code</span><span>Trigger Line</span><span></span>'
-  modalCueRows.appendChild(hdr)
-  if (cues.length === 0) { addCueRow('', ''); return }
-  cues.forEach(c => addCueRow(c.cue_code || '', c.trigger || ''))
-}
-
-el.btnEditCue.addEventListener('click', () => {
-  if (state.lightingIndex < 0) return
-  const scene = state.allScenes[state.lightingIndex]
-  modalSceneName.textContent = scene.name
-  buildCueRows(scene.lighting_cues || [])
-  modal.classList.remove('hidden')
-  const first = modalCueRows.querySelector('.cue-row-code')
-  if (first) first.focus()
-})
-
-document.getElementById('modal-add-row').addEventListener('click', () => addCueRow('', ''))
-document.getElementById('modal-cancel').addEventListener('click', () => modal.classList.add('hidden'))
-
-document.getElementById('modal-save').addEventListener('click', () => {
-  if (state.lightingIndex < 0) return
-  const scene = state.allScenes[state.lightingIndex]
-  const newCues = []
-  modalCueRows.querySelectorAll('.cue-row').forEach(row => {
-    const code = row.querySelector('.cue-row-code')?.value.trim() || ''
-    const trigger = row.querySelector('.cue-row-trigger')?.value.trim() || ''
-    if (code || trigger) newCues.push({ cue_code: code, trigger })
-  })
-  scene.lighting_cues = newCues
-  state.lightingSubIndex = Math.min(state.lightingSubIndex, Math.max(0, newCues.length - 1))
-  window.showrunner.saveLightingCue({ showId: state.showId, sceneRef: scene.sceneRef, cues: newCues })
-  modal.classList.add('hidden'); updateCenterPanel()
-})
-
-modal.addEventListener('click', e => { if (e.target === modal) modal.classList.add('hidden') })
 
 el.dissolveSlider.addEventListener('input', () => {
   state.dissolveTime = parseFloat(el.dissolveSlider.value)
@@ -1401,10 +1406,10 @@ function startTriggerEdit() {
     const newHtml = sanitizeTriggerHtml(el.backdropTrigger.innerHTML)
     scene.backdrop_trigger = newHtml
     el.backdropTrigger.contentEditable = 'false'
-    el.backdropTrigger.innerHTML = newHtml || 'Click → when the scene changes'
+    el.backdropTrigger.innerHTML = triggerDisplayHtml(newHtml)
     triggerToolbar.classList.add('hidden')
     _triggerSaveFn = null
-    el.btnTriggerEdit.textContent = '✏️ Edit'
+    el.btnTriggerEdit.textContent = 'Edit trigger'
     window.showrunner.saveBackdropTrigger({
       showId: state.showId,
       sceneRef: scene.sceneRef,
@@ -1414,10 +1419,10 @@ function startTriggerEdit() {
 
   function cancel() {
     el.backdropTrigger.contentEditable = 'false'
-    el.backdropTrigger.innerHTML = currentHtml || 'Click → when the scene changes'
+    el.backdropTrigger.innerHTML = triggerDisplayHtml(currentHtml)
     triggerToolbar.classList.add('hidden')
     _triggerSaveFn = null
-    el.btnTriggerEdit.textContent = '✏️ Edit'
+    el.btnTriggerEdit.textContent = 'Edit trigger'
   }
 
   _triggerSaveFn = save
@@ -1521,7 +1526,7 @@ function isColorModified(s) {
 
 function updateColorIndicator() {
   const s = getColorForScene(state.backdropIndex)
-  el.btnColorToggle.classList.toggle('has-color', isColorModified(s))
+  el.ccAdjusted.classList.toggle('hidden', !isColorModified(s))
 }
 
 // pushLive controls whether this also broadcasts a 'color' command to the LED
@@ -1568,12 +1573,6 @@ function onColorSliderChange() {
   sendColorToLed(s)
   saveColorSettingsToDisk()
 }
-
-// Color Correction now stays permanently visible in the right panel — clicking
-// the "Color" button just scrolls it into view rather than toggling it.
-el.btnColorToggle.addEventListener('click', () => {
-  el.colorPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-})
 
 el.ccBrightness.addEventListener('input', onColorSliderChange)
 el.ccContrast.addEventListener('input', onColorSliderChange)
@@ -1644,8 +1643,7 @@ document.addEventListener('keydown', e => {
   if (e.code === 'Escape') { if (!helpOverlay.classList.contains('hidden')) { e.preventDefault(); closeHelp() } return }
   if (!helpOverlay.classList.contains('hidden')) return  // don't drive the show while help is open
   switch (e.code) {
-    case 'KeyB': e.preventDefault(); advanceBackdrop(); break
-    case 'KeyL': e.preventDefault(); advanceLighting(); break
+    case 'KeyB': e.preventDefault(); if (e.shiftKey) backBackdrop(); else advanceBackdrop(); break
     case 'Space': e.preventDefault(); el.btnBlack.click(); break
   }
   // STRESS-TEST DEBUG — SCENECASTER_STRESS_TEST — remove before customer build
@@ -1791,14 +1789,14 @@ function buildCueSheetHtml() {
     else if (isCustom) nameCell = `${escHtml(s.name)} <span class="tag">${s.isStill ? 'still' : 'added'}</span>`
     else nameCell = escHtml(s.name)
     const trigger = (s.backdrop_trigger || '').replace(/<br>/g, ' ')  // already sanitized to strong/em/br
-    const lighting = (s.lighting_cues || []).map(c => escHtml(c.cue_code || '')).filter(Boolean).join(', ')
+    const notes = escHtml(s.notes || '').replace(/\n/g, '<br>')
     return `<tr class="${skipped ? 'row-skip' : ''}">
       <td class="num">${numCell}</td>
       <td>${nameCell}</td>
       <td class="trig">${trigger}</td>
       <td class="pg">${s.mti_page ? escHtml(String(s.mti_page)) : ''}</td>
       <td class="pg">${transition}</td>
-      <td class="lt">${lighting}</td>
+      <td class="lt">${notes}</td>
     </tr>`
   }).join('')
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
@@ -1819,7 +1817,7 @@ function buildCueSheetHtml() {
   </style></head><body>
     <h1>${escHtml(showTitle)} — Cue Sheet</h1>
     <p class="sub">Generated ${dateStr} · e-llusion media SceneCaster</p>
-    <table><thead><tr><th>#</th><th>Scene</th><th>Trigger / Notes</th><th>MTI Pg</th><th>Transition</th><th>Lighting</th></tr></thead>
+    <table><thead><tr><th>#</th><th>Scene</th><th>Trigger</th><th>MTI Pg</th><th>Transition</th><th>Notes</th></tr></thead>
     <tbody>${rows}</tbody></table>
     <p class="foot">Reflects your customized running order.</p>
   </body></html>`
